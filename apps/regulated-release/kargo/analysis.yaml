@@ -1,0 +1,36 @@
+# The app answers, and it is this release in this stage.
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: smoke-test
+  namespace: regulated-release
+spec:
+  args:
+  - name: stage
+  - name: release
+  metrics:
+  - name: release
+    initialDelay: 5s
+    interval: 5s
+    count: 3
+    failureLimit: 1
+    # About 5 minutes, for DNS and certificates on the first deploy.
+    consecutiveErrorLimit: 60
+    successCondition: result == '{{ args.release }}'
+    provider:
+      web:
+        url: https://regulated-release-{{ args.stage }}.akpdemoapps.link/env
+        timeoutSeconds: 10
+        jsonPath: '{$.semver}'
+  - name: stage
+    initialDelay: 5s
+    interval: 5s
+    count: 3
+    failureLimit: 1
+    consecutiveErrorLimit: 60
+    successCondition: result == '{{ args.stage }}'
+    provider:
+      web:
+        url: https://regulated-release-{{ args.stage }}.akpdemoapps.link/env
+        timeoutSeconds: 10
+        jsonPath: '{$.stage}'

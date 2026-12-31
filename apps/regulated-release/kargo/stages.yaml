@@ -1,0 +1,675 @@
+# dev -> staging -> change-jira or change-snow -> prod-east -> prod-west -> close-change
+#
+# A change stage collects the evidence and waits for the approval. It deploys
+# nothing. What it records on the Freight (prod-release, prod-approved-by and so
+# on) is what the prod stages read, and they refuse a Freight without it.
+#
+# The calls with kind: ClusterPromotionTask go to kargo-shared/controls/. Read its
+# rules for callers before changing one. The other tasks are in this folder.
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Stage
+metadata:
+  name: dev
+  namespace: regulated-release
+  annotations:
+    kargo.akuity.io/color: green
+spec:
+  shard: sedemo-primary
+  requestedFreight:
+  - origin:
+      kind: Warehouse
+      name: regulated-release
+    sources:
+      direct: true
+  promotionTemplate:
+    spec:
+      steps:
+      # Standard skips the approval, so only this group may answer, and the answer
+      # is recorded with a name.
+      - uses: get-user-input
+        as: setup
+        config:
+          responders:
+          - claim: groups
+            value: sedemo-admin
+          display: How should this release be handled when it gets to prod?
+          pollInterval: 5s
+          schema:
+            type: object
+            additionalProperties: false
+            required:
+            - change_type
+            properties:
+              change_type:
+                type: string
+                title: Change type
+                description: Normal needs an approval in Jira or ServiceNow. Standard is pre-approved, and the ticket is only a record.
+                enum:
+                - Normal
+                - Standard
+                default: Normal
+              fail_prod_west:
+                type: boolean
+                title: Fail the prod-west deploy
+                description: For showing a failed release. The ticket is then marked as failed.
+                default: false
+      - uses: set-metadata
+        config:
+          updates:
+          - kind: Freight
+            name: ${{ ctx.targetFreight.name }}
+            values:
+              change-type: ${{ outputs['setup'].values.change_type }}
+              change-type-set-by: ${{ quote(outputs['setup'].respondedBy) }}
+              demo-fail-prod-west: ${{ outputs['setup'].values.fail_prod_west ?? false }}
+      - task:
+          name: render
+      - task:
+          name: release
+  verification:
+    analysisTemplates:
+    - name: smoke-test
+    args:
+    - name: stage
+      value: dev
+    - name: release
+      value: ${{ imageFrom('ghcr.io/akuity/sedemo-monorepo-rollouts-app').Tag }}-${{ commitFrom('https://github.com/akuity/sedemo-platform').ID[0:7] }}
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Stage
+metadata:
+  name: staging
+  namespace: regulated-release
+  annotations:
+    kargo.akuity.io/color: blue
+spec:
+  shard: sedemo-primary
+  requestedFreight:
+  - origin:
+      kind: Warehouse
+      name: regulated-release
+    sources:
+      stages:
+      - dev
+  promotionTemplate:
+    spec:
+      steps:
+      - task:
+          name: render
+      - task:
+          name: release
+  verification:
+    analysisTemplates:
+    - name: smoke-test
+    args:
+    - name: stage
+      value: staging
+    - name: release
+      value: ${{ imageFrom('ghcr.io/akuity/sedemo-monorepo-rollouts-app').Tag }}-${{ commitFrom('https://github.com/akuity/sedemo-platform').ID[0:7] }}
+# The two change stages differ only in the gate and in where an emergency opens
+# its incident. Keep them in step.
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Stage
+metadata:
+  name: change-jira
+  namespace: regulated-release
+  annotations:
+    kargo.akuity.io/color: amber
+spec:
+  requestedFreight:
+  - origin:
+      kind: Warehouse
+      name: regulated-release
+    sources:
+      stages:
+      - staging
+  promotionTemplate:
+    spec:
+      steps:
+      - task:
+          name: controls-release-form
+        as: form
+        vars:
+        - name: imageRepo
+          value: ghcr.io/akuity/sedemo-monorepo-rollouts-app
+        - name: releaserGroup
+          value: sedemo-admin
+        - name: breakGlassGroup
+          value: sedemo-breakglass
+      - task:
+          name: render
+        as: render
+        vars:
+        - name: targetStage
+          value: prod-east
+      - task: {name: controls-checks, kind: ClusterPromotionTask}
+        as: checks
+        vars:
+        - name: releaseType
+          value: ${{ outputs['form']?.type ?? 'none' }}
+        - name: imageRepo
+          value: ghcr.io/akuity/sedemo-monorepo-rollouts-app
+        - name: imageScan
+          value: "on"
+        - name: policyCheck
+          value: "on"
+        - name: policy
+          value: ./policy/apps/regulated-release/policies/prod-policies.yaml
+        - name: manifests
+          value: ./out/manifests.yaml
+        - name: ciEvidence
+          value: "on"
+        - name: secretScan
+          value: "on"
+        - name: sourceRepo
+          value: https://github.com/akuity/sedemo-monorepo
+        - name: secretScanPath
+          value: rollouts-app
+        - name: signature
+          value: "off"
+      - task:
+          name: review-diff
+        as: review
+        vars:
+        - name: base
+          value: ${{ quote(outputs['render']?.base ?? '') }}
+      - task:
+          name: gate-jira
+        as: gate
+        vars:
+        # Set in dev. Normal if it is missing, so a gap never skips the approval.
+        - name: changeType
+          value: ${{ freightMetadata(ctx.targetFreight.name)?.['change-type'] ?? 'Normal' }}
+        - name: releaseType
+          value: ${{ outputs['form']?.type ?? 'none' }}
+        - name: summary
+          value: "[regulated-release] Release ${{ imageFrom('ghcr.io/akuity/sedemo-monorepo-rollouts-app').Tag }} to prod"
+        # The note, plus what the approver needs to decide.
+        - name: note
+          value: >-
+            ${{ '"' + string(outputs['form']?.note ?? 'none')
+            + ' | Change type: ' + string(freightMetadata(ctx.targetFreight.name)?.['change-type'] ?? 'Normal')
+            + ', set by ' + string(freightMetadata(ctx.targetFreight.name)?.['change-type-set-by'] ?? 'default')
+            + ' | Rendered diff: ' + string(outputs['review']?.url ?? 'none')
+            + ' | Checks passed: ' + string(outputs['checks']?.passed ?? 'none') + '"' }}
+        - name: checksPassed
+          value: ${{ outputs['checks']?.passed ?? 'none' }}
+      - task: {name: controls-break-glass, kind: ClusterPromotionTask}
+        as: break-glass
+        vars:
+        - name: releaseType
+          value: ${{ outputs['form']?.type ?? 'none' }}
+        - name: requestedBy
+          value: ${{ outputs['form']?.requestedBy ?? 'none' }}
+        - name: note
+          value: ${{ '"' + string(outputs['form']?.note ?? 'none') + '"' }}
+        - name: breakGlassGroup
+          value: sedemo-breakglass
+        - name: incident
+          value: jira
+        - name: imageRepo
+          value: ghcr.io/akuity/sedemo-monorepo-rollouts-app
+        - name: imageScan
+          value: "on"
+        - name: policyCheck
+          value: "on"
+        - name: policy
+          value: ./policy/apps/regulated-release/policies/prod-policies.yaml
+        - name: manifests
+          value: ./out/manifests.yaml
+        - name: ciEvidence
+          value: "on"
+        - name: secretScan
+          value: "on"
+        - name: sourceRepo
+          value: https://github.com/akuity/sedemo-monorepo
+        - name: secretScanPath
+          value: rollouts-app
+        - name: signature
+          value: "off"
+      - task: {name: controls-record, kind: ClusterPromotionTask}
+        as: record
+        vars:
+        - name: releaseType
+          value: ${{ outputs['form']?.type ?? 'none' }}
+        - name: approvedBy
+          value: ${{ outputs['gate']?.approvedBy ?? 'none' }}
+        - name: authorizedBy
+          value: ${{ outputs['break-glass']?.authorizedBy ?? 'none' }}
+        - name: change
+          value: ${{ outputs['gate']?.change ?? 'none' }}
+        - name: checksPassed
+          value: ${{ outputs['checks']?.passed ?? 'none' }}
+        - name: ciCheckRuns
+          value: ${{ outputs['checks']?.ciCheckRuns ?? 'none' }}
+        - name: note
+          value: ${{ '"' + string(outputs['form']?.note ?? 'none') + '"' }}
+      # Which system the later stages update, and who asked. The prod stages run on
+      # their own, so prod-promoted-by ends up naming Kargo, not a person.
+      - uses: set-metadata
+        config:
+          updates:
+          - kind: Freight
+            name: ${{ ctx.targetFreight.name }}
+            values:
+              change-system: jira
+              change-requested-by: ${{ quote(outputs['form']?.requestedBy ?? 'unknown') }}
+              change-promotion: ${{ ctx.promotion }}
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Stage
+metadata:
+  name: change-snow
+  namespace: regulated-release
+  annotations:
+    kargo.akuity.io/color: amber
+spec:
+  requestedFreight:
+  - origin:
+      kind: Warehouse
+      name: regulated-release
+    sources:
+      stages:
+      - staging
+  promotionTemplate:
+    spec:
+      steps:
+      - task:
+          name: controls-release-form
+        as: form
+        vars:
+        - name: imageRepo
+          value: ghcr.io/akuity/sedemo-monorepo-rollouts-app
+        - name: releaserGroup
+          value: sedemo-admin
+        - name: breakGlassGroup
+          value: sedemo-breakglass
+      - task:
+          name: render
+        as: render
+        vars:
+        - name: targetStage
+          value: prod-east
+      - task: {name: controls-checks, kind: ClusterPromotionTask}
+        as: checks
+        vars:
+        - name: releaseType
+          value: ${{ outputs['form']?.type ?? 'none' }}
+        - name: imageRepo
+          value: ghcr.io/akuity/sedemo-monorepo-rollouts-app
+        - name: imageScan
+          value: "on"
+        - name: policyCheck
+          value: "on"
+        - name: policy
+          value: ./policy/apps/regulated-release/policies/prod-policies.yaml
+        - name: manifests
+          value: ./out/manifests.yaml
+        - name: ciEvidence
+          value: "on"
+        - name: secretScan
+          value: "on"
+        - name: sourceRepo
+          value: https://github.com/akuity/sedemo-monorepo
+        - name: secretScanPath
+          value: rollouts-app
+        - name: signature
+          value: "off"
+      - task:
+          name: review-diff
+        as: review
+        vars:
+        - name: base
+          value: ${{ quote(outputs['render']?.base ?? '') }}
+      - task:
+          name: gate-snow
+        as: gate
+        vars:
+        # Set in dev. Normal if it is missing, so a gap never skips the approval.
+        - name: changeType
+          value: ${{ freightMetadata(ctx.targetFreight.name)?.['change-type'] ?? 'Normal' }}
+        - name: releaseType
+          value: ${{ outputs['form']?.type ?? 'none' }}
+        - name: summary
+          value: "[regulated-release] Release ${{ imageFrom('ghcr.io/akuity/sedemo-monorepo-rollouts-app').Tag }} to prod"
+        # The note, plus what the approver needs to decide.
+        - name: note
+          value: >-
+            ${{ '"' + string(outputs['form']?.note ?? 'none')
+            + ' | Change type: ' + string(freightMetadata(ctx.targetFreight.name)?.['change-type'] ?? 'Normal')
+            + ', set by ' + string(freightMetadata(ctx.targetFreight.name)?.['change-type-set-by'] ?? 'default')
+            + ' | Rendered diff: ' + string(outputs['review']?.url ?? 'none')
+            + ' | Checks passed: ' + string(outputs['checks']?.passed ?? 'none') + '"' }}
+        - name: checksPassed
+          value: ${{ outputs['checks']?.passed ?? 'none' }}
+      - task: {name: controls-break-glass, kind: ClusterPromotionTask}
+        as: break-glass
+        vars:
+        - name: releaseType
+          value: ${{ outputs['form']?.type ?? 'none' }}
+        - name: requestedBy
+          value: ${{ outputs['form']?.requestedBy ?? 'none' }}
+        - name: note
+          value: ${{ '"' + string(outputs['form']?.note ?? 'none') + '"' }}
+        - name: breakGlassGroup
+          value: sedemo-breakglass
+        - name: incident
+          value: servicenow
+        - name: imageRepo
+          value: ghcr.io/akuity/sedemo-monorepo-rollouts-app
+        - name: imageScan
+          value: "on"
+        - name: policyCheck
+          value: "on"
+        - name: policy
+          value: ./policy/apps/regulated-release/policies/prod-policies.yaml
+        - name: manifests
+          value: ./out/manifests.yaml
+        - name: ciEvidence
+          value: "on"
+        - name: secretScan
+          value: "on"
+        - name: sourceRepo
+          value: https://github.com/akuity/sedemo-monorepo
+        - name: secretScanPath
+          value: rollouts-app
+        - name: signature
+          value: "off"
+      - task: {name: controls-record, kind: ClusterPromotionTask}
+        as: record
+        vars:
+        - name: releaseType
+          value: ${{ outputs['form']?.type ?? 'none' }}
+        - name: approvedBy
+          value: ${{ outputs['gate']?.approvedBy ?? 'none' }}
+        - name: authorizedBy
+          value: ${{ outputs['break-glass']?.authorizedBy ?? 'none' }}
+        - name: change
+          value: ${{ outputs['gate']?.change ?? 'none' }}
+        - name: checksPassed
+          value: ${{ outputs['checks']?.passed ?? 'none' }}
+        - name: ciCheckRuns
+          value: ${{ outputs['checks']?.ciCheckRuns ?? 'none' }}
+        - name: note
+          value: ${{ '"' + string(outputs['form']?.note ?? 'none') + '"' }}
+      # Which system the later stages update, and who asked. The prod stages run on
+      # their own, so prod-promoted-by ends up naming Kargo, not a person.
+      - uses: set-metadata
+        config:
+          updates:
+          - kind: Freight
+            name: ${{ ctx.targetFreight.name }}
+            values:
+              change-system: servicenow
+              change-requested-by: ${{ quote(outputs['form']?.requestedBy ?? 'unknown') }}
+              change-promotion: ${{ ctx.promotion }}
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Stage
+metadata:
+  name: prod-east
+  namespace: regulated-release
+  annotations:
+    kargo.akuity.io/color: violet
+spec:
+  shard: sedemo-primary
+  requestedFreight:
+  - origin:
+      kind: Warehouse
+      name: regulated-release
+    sources:
+      # Approved through either one is enough. MatchUpstream needs a single
+      # upstream stage, so this takes the newest approved Freight.
+      stages:
+      - change-jira
+      - change-snow
+      availabilityStrategy: OneOf
+      autoPromotionOptions:
+        selectionPolicy: NewestFreight
+  promotionTemplate:
+    spec:
+      steps:
+      - task:
+          name: render
+      # The other checks passed before the approval. This one is on the exact
+      # manifests this stage deploys.
+      - task: {name: controls-checks, kind: ClusterPromotionTask}
+        as: checks
+        vars:
+        - name: releaseType
+          value: ${{ freightMetadata(ctx.targetFreight.name)?.['prod-release'] ?? 'none' }}
+        - name: imageRepo
+          value: ghcr.io/akuity/sedemo-monorepo-rollouts-app
+        - name: imageScan
+          value: "off"
+        - name: policyCheck
+          value: "on"
+        - name: policy
+          value: ./policy/apps/regulated-release/policies/prod-policies.yaml
+        - name: manifests
+          value: ./out/manifests.yaml
+        - name: ciEvidence
+          value: "off"
+        - name: secretScan
+          value: "off"
+        - name: signature
+          value: "off"
+      # Stops a Freight with no approval on record, even one that was manually
+      # approved for this stage in Kargo.
+      - task: {name: controls-record, kind: ClusterPromotionTask}
+        as: record
+        vars:
+        - name: releaseType
+          value: ${{ freightMetadata(ctx.targetFreight.name)?.['prod-release'] ?? 'none' }}
+        - name: approvedBy
+          value: ${{ freightMetadata(ctx.targetFreight.name)?.['prod-approved-by'] ?? 'none' }}
+        - name: authorizedBy
+          value: ${{ freightMetadata(ctx.targetFreight.name)?.['break-glass-authorized-by'] ?? 'none' }}
+        - name: change
+          value: ${{ freightMetadata(ctx.targetFreight.name)?.['prod-change'] ?? 'none' }}
+        - name: checksPassed
+          value: ${{ freightMetadata(ctx.targetFreight.name)?.['prod-checks-passed'] ?? 'none' }}
+        - name: ciCheckRuns
+          value: ${{ freightMetadata(ctx.targetFreight.name)?.['prod-ci-check-runs'] ?? 'none' }}
+        - name: note
+          value: ${{ '"' + string(freightMetadata(ctx.targetFreight.name)?.['prod-note'] ?? 'none') + '"' }}
+      - task:
+          name: release
+      - task:
+          name: change-failed
+  verification:
+    analysisTemplates:
+    - name: smoke-test
+    args:
+    - name: stage
+      value: prod-east
+    - name: release
+      value: ${{ imageFrom('ghcr.io/akuity/sedemo-monorepo-rollouts-app').Tag }}-${{ commitFrom('https://github.com/akuity/sedemo-platform').ID[0:7] }}
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Stage
+metadata:
+  name: prod-west
+  namespace: regulated-release
+  annotations:
+    kargo.akuity.io/color: violet
+spec:
+  shard: sedemo-primary
+  requestedFreight:
+  - origin:
+      kind: Warehouse
+      name: regulated-release
+    sources:
+      stages:
+      - prod-east
+      requiredSoakTime: 2m0s
+      autoPromotionOptions:
+        selectionPolicy: MatchUpstream
+  promotionTemplate:
+    spec:
+      steps:
+      - task:
+          name: render
+      # The other checks passed before the approval. This one is on the exact
+      # manifests this stage deploys.
+      - task: {name: controls-checks, kind: ClusterPromotionTask}
+        as: checks
+        vars:
+        - name: releaseType
+          value: ${{ freightMetadata(ctx.targetFreight.name)?.['prod-release'] ?? 'none' }}
+        - name: imageRepo
+          value: ghcr.io/akuity/sedemo-monorepo-rollouts-app
+        - name: imageScan
+          value: "off"
+        - name: policyCheck
+          value: "on"
+        - name: policy
+          value: ./policy/apps/regulated-release/policies/prod-policies.yaml
+        - name: manifests
+          value: ./out/manifests.yaml
+        - name: ciEvidence
+          value: "off"
+        - name: secretScan
+          value: "off"
+        - name: signature
+          value: "off"
+      # Stops a Freight with no approval on record, even one that was manually
+      # approved for this stage in Kargo.
+      - task: {name: controls-record, kind: ClusterPromotionTask}
+        as: record
+        vars:
+        - name: releaseType
+          value: ${{ freightMetadata(ctx.targetFreight.name)?.['prod-release'] ?? 'none' }}
+        - name: approvedBy
+          value: ${{ freightMetadata(ctx.targetFreight.name)?.['prod-approved-by'] ?? 'none' }}
+        - name: authorizedBy
+          value: ${{ freightMetadata(ctx.targetFreight.name)?.['break-glass-authorized-by'] ?? 'none' }}
+        - name: change
+          value: ${{ freightMetadata(ctx.targetFreight.name)?.['prod-change'] ?? 'none' }}
+        - name: checksPassed
+          value: ${{ freightMetadata(ctx.targetFreight.name)?.['prod-checks-passed'] ?? 'none' }}
+        - name: ciCheckRuns
+          value: ${{ freightMetadata(ctx.targetFreight.name)?.['prod-ci-check-runs'] ?? 'none' }}
+        - name: note
+          value: ${{ '"' + string(freightMetadata(ctx.targetFreight.name)?.['prod-note'] ?? 'none') + '"' }}
+      - task:
+          name: release
+      # Set in the form in dev.
+      - uses: fail
+        as: demo-failure
+        if: ${{ success() && (string(freightMetadata(ctx.targetFreight.name)?.['demo-fail-prod-west'] ?? 'false') == 'true') }}
+        config:
+          message: Demo failure in prod-west, set in the form in dev.
+      - task:
+          name: change-failed
+  verification:
+    analysisTemplates:
+    - name: smoke-test
+    args:
+    - name: stage
+      value: prod-west
+    - name: release
+      value: ${{ imageFrom('ghcr.io/akuity/sedemo-monorepo-rollouts-app').Tag }}-${{ commitFrom('https://github.com/akuity/sedemo-platform').ID[0:7] }}
+---
+# Updates the change once both regions are out. An emergency has no change: its
+# incident stays open for the review.
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Stage
+metadata:
+  name: close-change
+  namespace: regulated-release
+  annotations:
+    kargo.akuity.io/color: gray
+spec:
+  requestedFreight:
+  - origin:
+      kind: Warehouse
+      name: regulated-release
+    sources:
+      stages:
+      - prod-west
+      autoPromotionOptions:
+        selectionPolicy: MatchUpstream
+  promotionTemplate:
+    spec:
+      vars:
+      - name: changeSystem
+        value: ${{ freightMetadata(ctx.targetFreight.name)?.['change-system'] ?? 'none' }}
+      - name: releaseKind
+        value: ${{ freightMetadata(ctx.targetFreight.name)?.['prod-release'] ?? 'none' }}
+      - name: change
+        value: ${{ freightMetadata(ctx.targetFreight.name)?.['prod-change'] ?? 'none' }}
+      steps:
+      # Jira: a comment only. The ticket stays in Approved.
+      - uses: jira
+        if: ${{ success() && vars.releaseKind == 'normal' && vars.changeSystem == 'jira' }}
+        config:
+          credentials:
+            sharedSecretName: jira-access-secret
+          commentOnIssue:
+            issueKey: ${{ vars.change }}
+            body: "Released to prod-east and prod-west. See https://kargo.akpdemoapps.link/project/${{ ctx.project }}/promotion/${{ ctx.promotion }}"
+      # ServiceNow: gate-snow outputs the number, and snow-update needs the sys_id.
+      - uses: snow-query-records
+        as: snow-change
+        if: ${{ success() && vars.releaseKind == 'normal' && vars.changeSystem == 'servicenow' }}
+        config:
+          credentials: &snow
+            sharedSecretName: kargo-step-snow
+            type: basic
+          tableName: change_request
+          query:
+            number: ${{ vars.change }}
+      # ServiceNow adds a testing task of its own, which must close first. Not
+      # every change has one.
+      - uses: snow-query-records
+        as: snow-test-task
+        if: ${{ success() && vars.releaseKind == 'normal' && vars.changeSystem == 'servicenow' }}
+        continueOnError: true
+        config:
+          credentials: *snow
+          tableName: change_task
+          query:
+            change_request: ${{ vars.change }}
+            change_task_type: testing
+            state: "1"
+      - uses: snow-update
+        if: ${{ success() && vars.releaseKind == 'normal' && vars.changeSystem == 'servicenow' && outputs['snow-test-task']?.sys_id != nil }}
+        config:
+          credentials: *snow
+          tableName: change_task
+          ticketId: ${{ outputs['snow-test-task'].sys_id }}
+          parameters:
+            state: "3"
+            close_notes: Smoke tests passed in both regions.
+      # Review (0), then Closed (3).
+      - uses: snow-update
+        if: ${{ success() && vars.releaseKind == 'normal' && vars.changeSystem == 'servicenow' }}
+        config:
+          credentials: *snow
+          tableName: change_request
+          ticketId: ${{ outputs['snow-change'].sys_id }}
+          parameters:
+            state: "0"
+            work_notes: Released to prod-east and prod-west.
+      - uses: snow-update
+        if: ${{ success() && vars.releaseKind == 'normal' && vars.changeSystem == 'servicenow' }}
+        config:
+          credentials: *snow
+          tableName: change_request
+          ticketId: ${{ outputs['snow-change'].sys_id }}
+          parameters:
+            state: "3"
+            close_code: successful
+            close_notes: Released to prod-east and prod-west.
+      - uses: record-audit-event
+        retry:
+          errorThreshold: 3
+        config:
+          type: prod-release-completed
+          message: >-
+            Freight ${{ ctx.targetFreight.alias }} is live in prod-east and
+            prod-west. Release type: ${{ vars.releaseKind }}.
+            Change: ${{ vars.releaseKind == 'normal' ? vars.change : 'none (emergency)' }}.

@@ -1,0 +1,19 @@
+# Kargo sets image.tag, stage and release.id.
+image:
+  repository: ghcr.io/akuity/sedemo-monorepo-rollouts-app
+  tag: latest
+
+stage: dev
+
+release:
+  # Unique per Freight, reported by the app at /env.
+  id: local
+
+replicaCount: 1
+
+# Required on prod workloads by policies/prod-policies.yaml. Set it to "" and
+# the policy check blocks the next release.
+purpose: demo
+
+# Host: <Helm release name>-<stage>.<rootDomain>
+rootDomain: akpdemoapps.link

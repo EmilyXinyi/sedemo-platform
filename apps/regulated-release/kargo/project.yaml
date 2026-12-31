@@ -1,0 +1,40 @@
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Project
+metadata:
+  name: regulated-release
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: ProjectConfig
+metadata:
+  name: regulated-release
+  namespace: regulated-release
+spec:
+  stageLinks:
+  - title: App UI
+    description: The app running in this stage
+    url: 'https://regulated-release-{{ .stage.metadata.name }}.akpdemoapps.link'
+    if: stage.metadata.name in ['dev', 'staging', 'prod-east', 'prod-west']
+  - title: Argo CD
+    description: The Argo CD Application
+    url: 'https://argo.akpdemoapps.link/applications/argocd/regulated-release-{{ .stage.metadata.name }}'
+    if: stage.metadata.name in ['dev', 'staging', 'prod-east', 'prod-west']
+  freightLinks:
+  - title: Commit
+    description: The commit in this Freight, with its chart and settings
+    url: '{{ (index .freight.commits 0).repoURL }}/commit/{{ (index .freight.commits 0).id }}'
+    if: freight.commits != nil && len(freight.commits) > 0
+  # dev is manual because it starts with a form: left on auto, every new Freight
+  # would wait there for an answer. staging and the change stages are manual too. Once a change is approved,
+  # everything after it runs on its own.
+  promotionPolicies:
+  - stageSelector:
+      name: prod-east
+    autoPromotionEnabled: true
+  - stageSelector:
+      name: prod-west
+    autoPromotionEnabled: true
+  - stageSelector:
+      name: close-change
+    autoPromotionEnabled: true

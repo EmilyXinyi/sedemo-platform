@@ -1,0 +1,40 @@
+# Each app errors until its stage's first promotion creates the rendered branch.
+# The change and close stages deploy nothing, so they have no app.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: regulated-release
+  namespace: argocd
+spec:
+  generators:
+  - list:
+      elements:
+      - stage: dev
+      - stage: staging
+      - stage: prod-east
+      - stage: prod-west
+  template:
+    metadata:
+      name: regulated-release-{{stage}}
+      annotations:
+        kargo.akuity.io/authorized-stage: regulated-release:{{stage}}
+        notifications.argoproj.io/subscriptions: |
+          - trigger: [on-sync-succeeded, on-sync-running]
+            destinations:
+              - service: sedemo
+                recipients: [argo-notifications]
+    spec:
+      project: regulated-release
+      source:
+        repoURL: https://github.com/akuity/sedemo-platform
+        targetRevision: rendered/regulated-release/{{stage}}
+        path: .
+      destination:
+        name: sedemo-primary
+        namespace: regulated-release-{{stage}}
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+        - CreateNamespace=true

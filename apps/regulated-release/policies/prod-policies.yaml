@@ -1,0 +1,69 @@
+# Checked against the rendered prod manifests, before approval and again in each
+# prod stage. One violation blocks a normal release. Read from main, not from the
+# Freight's commit, so a release can't weaken them.
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: prod-require-purpose-label
+spec:
+  validationFailureAction: Enforce
+  rules:
+  - name: purpose-label-on-workloads
+    match:
+      any:
+      - resources:
+          kinds:
+          - Deployment
+    validate:
+      message: "Prod workloads need a 'purpose' label on the pod template. Set purpose in chart/values.yaml."
+      pattern:
+        spec:
+          template:
+            metadata:
+              labels:
+                purpose: "?*"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: prod-approved-registries
+spec:
+  validationFailureAction: Enforce
+  rules:
+  - name: images-from-approved-registries
+    match:
+      any:
+      - resources:
+          kinds:
+          - Deployment
+    validate:
+      message: "Prod images must come from an approved registry (ghcr.io/akuity/*)."
+      pattern:
+        spec:
+          template:
+            spec:
+              containers:
+              - image: "ghcr.io/akuity/*"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: prod-disallow-privileged
+spec:
+  validationFailureAction: Enforce
+  rules:
+  - name: no-privileged-containers
+    match:
+      any:
+      - resources:
+          kinds:
+          - Deployment
+    validate:
+      message: "Privileged containers aren't allowed in prod."
+      pattern:
+        spec:
+          template:
+            spec:
+              containers:
+              - =(securityContext):
+                  =(privileged): "false"

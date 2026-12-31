@@ -1,0 +1,23 @@
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata:
+  name: regulated-release
+  namespace: regulated-release
+spec:
+  interval: 2m0s
+  subscriptions:
+  - image:
+      repoURL: ghcr.io/akuity/sedemo-monorepo-rollouts-app
+      discoveryLimit: 10
+      imageSelectionStrategy: NewestBuild
+      # e.g. 50-blue. No -bad images: this demo is about approvals.
+      allowTagsRegexes:
+      - ^\d+-[a-z]+$
+  - git:
+      repoURL: https://github.com/akuity/sedemo-platform
+      commitSelectionStrategy: NewestFromBranch
+      branch: main
+      discoveryLimit: 10
+      includePaths:
+      - apps/regulated-release/chart
+      - apps/regulated-release/env

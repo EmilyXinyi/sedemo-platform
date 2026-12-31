@@ -85,6 +85,12 @@ Cluster add-ons installed via ArgoCD, including:
 
 [`apps/microservices-release`](/apps/microservices-release/) releases Google's Online Boutique three ways: seven backend services in one promotion, three frontend services one at a time in a fixed order, and a load generator on its own schedule. It shows promotion patterns only, so everything is set to 0 replicas.
 
+### Regulated Releases with Jira or ServiceNow
+
+[`apps/regulated-release`](/apps/regulated-release/) puts every prod release through the same checks and an approval in Jira or ServiceNow, whichever the prospect uses. The approver gets the evidence and a rendered diff in the ticket. Prod then rolls out one region at a time, and refuses any release with no approval on record.
+
+**URLs:** `regulated-release-{stage}.akpdemoapps.link`
+
 ### Active-Active Multi-Region Deployment
 
 [`apps/active-active`](/apps/active-active/) demonstrates a high-availability multi-region pipeline with parallel dev regions, a convergence gate (both `dev-east` and `dev-west` must pass before staging advances), and a ServiceNow change management lifecycle split across `approve` and `close` stages.

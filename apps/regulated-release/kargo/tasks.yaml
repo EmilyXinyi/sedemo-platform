@@ -1,0 +1,188 @@
+# Tasks used only by this demo. The release controls and the Jira and ServiceNow
+# gates are shared: see kargo-shared/controls/.
+#
+# render: clones the Freight's commit and renders one stage into ./out.
+# Output: base (the commit now on that stage's rendered branch, or empty).
+apiVersion: kargo.akuity.io/v1alpha1
+kind: PromotionTask
+metadata:
+  name: render
+  namespace: regulated-release
+spec:
+  vars:
+  - name: repoURL
+    value: https://github.com/akuity/sedemo-platform
+  - name: imageRepo
+    value: ghcr.io/akuity/sedemo-monorepo-rollouts-app
+  # The stage to render for. The change stages render prod-east.
+  - name: targetStage
+    value: ${{ ctx.stage }}
+  steps:
+  # ./policy is main, not the Freight's commit, so a release can't weaken the
+  # policies it is checked against.
+  - uses: git-clone
+    as: clone
+    config:
+      repoURL: ${{ vars.repoURL }}
+      checkout:
+      - commit: ${{ commitFrom(vars.repoURL).ID }}
+        path: ./src
+        as: src
+      - branch: main
+        path: ./policy
+        as: policy
+      - branch: rendered/regulated-release/${{ vars.targetStage }}
+        create: true
+        path: ./out
+        as: rendered
+  - uses: git-clear
+    config:
+      path: ./out
+  - uses: helm-template
+    config:
+      releaseName: regulated-release
+      namespace: regulated-release-${{ vars.targetStage }}
+      path: ./src/apps/regulated-release/chart
+      valuesFiles:
+      - ./src/apps/regulated-release/env/${{ vars.targetStage }}.yaml
+      setValues:
+      - key: image.tag
+        value: ${{ imageFrom(vars.imageRepo).Tag }}
+      - key: stage
+        value: ${{ vars.targetStage }}
+      # Must match the smoke-test args in stages.yaml.
+      - key: release.id
+        value: ${{ imageFrom(vars.imageRepo).Tag }}-${{ commitFrom(vars.repoURL).ID[0:7] }}
+      outPath: ./out/manifests.yaml
+  - uses: compose-output
+    as: output
+    config:
+      base: ${{ quote(task.outputs.clone?.commits?.rendered ?? '') }}
+---
+# release: commits what render wrote, pushes it and syncs the stage's app.
+apiVersion: kargo.akuity.io/v1alpha1
+kind: PromotionTask
+metadata:
+  name: release
+  namespace: regulated-release
+spec:
+  vars:
+  - name: repoURL
+    value: https://github.com/akuity/sedemo-platform
+  - name: imageRepo
+    value: ghcr.io/akuity/sedemo-monorepo-rollouts-app
+  steps:
+  - uses: git-commit
+    config:
+      path: ./out
+      message: "regulated-release/${{ ctx.stage }}: ${{ imageFrom(vars.imageRepo).Tag }} [skip ci]"
+  - uses: git-push
+    as: push
+    retry:
+      errorThreshold: 3
+    config:
+      path: ./out
+      targetBranch: rendered/regulated-release/${{ ctx.stage }}
+  - uses: argocd-update
+    config:
+      apps:
+      - name: regulated-release-${{ ctx.stage }}
+        sources:
+        - repoURL: ${{ vars.repoURL }}
+          desiredRevision: ${{ task.outputs['push'].commit }}
+---
+# review-diff: pushes the render to a branch of its own and links the change from
+# what prod-east runs now. For the approver to read; nothing deploys from it.
+# Output: url.
+apiVersion: kargo.akuity.io/v1alpha1
+kind: PromotionTask
+metadata:
+  name: review-diff
+  namespace: regulated-release
+spec:
+  vars:
+  - name: repoURL
+    value: https://github.com/akuity/sedemo-platform
+  - name: imageRepo
+    value: ghcr.io/akuity/sedemo-monorepo-rollouts-app
+  # The base output of render.
+  - name: base
+  steps:
+  - uses: git-commit
+    config:
+      path: ./out
+      message: "regulated-release/prod-east: ${{ imageFrom(vars.imageRepo).Tag }}, for review [skip ci]"
+  - uses: git-push
+    as: push
+    retry:
+      errorThreshold: 3
+    config:
+      path: ./out
+      generateTargetBranch: true
+  # The first release has nothing to compare with, so it links the whole render.
+  - uses: compose-output
+    as: output
+    config:
+      url: >-
+        ${{ (vars.base ?? '') == '' || vars.base == task.outputs.push.commit
+        ? vars.repoURL + '/tree/' + task.outputs.push.commit
+        : vars.repoURL + '/compare/' + vars.base + '...' + task.outputs.push.commit }}
+  - uses: compose-output
+    as: links
+    config:
+      links:
+      - icon: faGithub
+        label: rendered diff
+        tooltip: What this release changes in prod-east
+        url: ${{ task.outputs.output.url }}
+---
+# change-failed: last step of each prod stage. If the promotion failed, it says so
+# on the change. close-change never runs for that Freight, so the change would
+# otherwise stay open with no reason. An emergency has no change, so it is skipped.
+apiVersion: kargo.akuity.io/v1alpha1
+kind: PromotionTask
+metadata:
+  name: change-failed
+  namespace: regulated-release
+spec:
+  vars:
+  # Written to the Freight by the change stage: jira or servicenow.
+  - name: changeSystem
+    value: ${{ freightMetadata(ctx.targetFreight.name)?.['change-system'] ?? 'none' }}
+  - name: releaseKind
+    value: ${{ freightMetadata(ctx.targetFreight.name)?.['prod-release'] ?? 'none' }}
+  - name: change
+    value: ${{ freightMetadata(ctx.targetFreight.name)?.['prod-change'] ?? 'none' }}
+  steps:
+  - uses: jira
+    if: ${{ failure() && vars.releaseKind == 'normal' && vars.changeSystem == 'jira' }}
+    config:
+      credentials:
+        sharedSecretName: jira-access-secret
+      commentOnIssue:
+        issueKey: ${{ vars.change }}
+        body: "The release to ${{ ctx.stage }} failed. See https://kargo.akpdemoapps.link/project/${{ ctx.project }}/promotion/${{ ctx.promotion }}"
+  # gate-snow outputs the change number, and snow-update needs the sys_id.
+  - uses: snow-query-records
+    as: snow-change
+    if: ${{ failure() && vars.releaseKind == 'normal' && vars.changeSystem == 'servicenow' }}
+    config:
+      credentials:
+        sharedSecretName: kargo-step-snow
+        type: basic
+      tableName: change_request
+      query:
+        number: ${{ vars.change }}
+  # state 0 is Review.
+  - uses: snow-update
+    if: ${{ failure() && vars.releaseKind == 'normal' && vars.changeSystem == 'servicenow' && task.outputs['snow-change']?.sys_id != nil }}
+    config:
+      credentials:
+        sharedSecretName: kargo-step-snow
+        type: basic
+      tableName: change_request
+      ticketId: ${{ task.outputs['snow-change'].sys_id }}
+      parameters:
+        state: "0"
+        close_code: unsuccessful
+        work_notes: "The release to ${{ ctx.stage }} failed. See https://kargo.akpdemoapps.link/project/${{ ctx.project }}/promotion/${{ ctx.promotion }}"
