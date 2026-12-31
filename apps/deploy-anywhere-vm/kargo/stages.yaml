@@ -1,0 +1,630 @@
+# Pipeline: dev -> qa -> prod-approval -> prod-east and prod-west, side by side.
+#
+# prod-approval is one human decision for both prods: a Jira CHANGE issue. It
+# has no VM and deploys nothing. Once it succeeds, prod-east and prod-west
+# promote the same Freight on their own.
+#
+# Stages wake and sleep, at the end of this file, are outside the pipeline:
+# they start and stop the VMs, by hand only, and never deploy.
+#
+# Every Stage in the pipeline:
+#   - runs on the `sedemo-primary` shard, whose cluster is in the same VPC as
+#     the VMs (verification depends on that);
+#   - requests Freight from both Warehouses (app, base-image);
+#   - renders with PromotionTask vm-render (tasks.yaml).
+#
+# Every Stage except prod-approval then:
+#   - pushes the render straight to rendered/deploy-anywhere-vm/<stage>;
+#   - converges with PromotionTask vm-converge (tasks.yaml);
+#   - verifies with AnalysisTemplate vm-health (analysis-template.yaml).
+#
+# When a re-promotion renders identical files (autoRollback, retries) the
+# commit is a no-op: nothing new is pushed, and the Stage still converges the
+# unchanged branch head, the commit git-push reports. wake and sleep render and
+# converge nothing.
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Stage
+metadata:
+  name: dev
+  namespace: deploy-anywhere-vm
+  annotations:
+    kargo.akuity.io/color: green
+spec:
+  shard: sedemo-primary
+  requestedFreight:
+  - origin:
+      kind: Warehouse
+      name: app
+    sources:
+      direct: true
+  - origin:
+      kind: Warehouse
+      name: base-image
+    sources:
+      direct: true
+  verification:
+    analysisTemplates:
+    - name: vm-health
+    args:
+    - name: stage
+      value: dev
+    - name: hosts
+      value: dev.deploy-anywhere-vm.internal:8080
+    - name: smoke
+      value: "false"
+    - name: appVersion
+      value: ${{ imageFrom("ghcr.io/akuity/sedemo-monorepo-rollouts-app", warehouse("app")).Tag }}
+  promotionTemplate:
+    spec:
+      steps:
+      - task:
+          name: vm-render
+        as: render
+      - uses: git-push
+        as: push
+        config:
+          path: ./out
+          targetBranch: rendered/deploy-anywhere-vm/dev
+      - task:
+          name: vm-converge
+        vars:
+        - name: release
+          value: "${{ outputs.render.appVersion }} on ${{ outputs.render.baseTemplate }}"
+        - name: platformRef
+          value: ${{ outputs.push.commit }}
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Stage
+metadata:
+  name: qa
+  namespace: deploy-anywhere-vm
+  annotations:
+    kargo.akuity.io/color: teal
+spec:
+  shard: sedemo-primary
+  requestedFreight:
+  - origin:
+      kind: Warehouse
+      name: app
+    sources:
+      stages:
+      - dev
+  - origin:
+      kind: Warehouse
+      name: base-image
+    sources:
+      stages:
+      - dev
+  verification:
+    analysisTemplates:
+    - name: vm-health
+    args:
+    - name: stage
+      value: qa
+    - name: hosts
+      value: qa.deploy-anywhere-vm.internal:8080
+    # Cut order item 1: set to "false" to drop the qa smoke checks.
+    - name: smoke
+      value: "true"
+    - name: appVersion
+      value: ${{ imageFrom("ghcr.io/akuity/sedemo-monorepo-rollouts-app", warehouse("app")).Tag }}
+  promotionTemplate:
+    spec:
+      steps:
+      - task:
+          name: vm-render
+        as: render
+      - uses: git-push
+        as: push
+        config:
+          path: ./out
+          targetBranch: rendered/deploy-anywhere-vm/qa
+      - task:
+          name: vm-converge
+        vars:
+        - name: release
+          value: "${{ outputs.render.appVersion }} on ${{ outputs.render.baseTemplate }}"
+        - name: platformRef
+          value: ${{ outputs.push.commit }}
+---
+# prod-approval: the one approval for both prods. It renders, opens a Jira
+# CHANGE issue and waits for Approved. It has no VM, so it has no verification:
+# Kargo marks its Freight verified when the promotion succeeds. The render is
+# only read for the ticket and is never pushed.
+#
+# The Stage holds one Freight of each kind, and a promotion takes the other kind
+# along, even one whose own promotion was rejected and aborted. So the Stage
+# remembers, in its metadata, what the last issue requested (requested-*) and what
+# was last approved (approved-*), and its first step refuses to take along Freight
+# that was requested and not approved. Expressions cannot name that Freight, so it
+# is identified by its artifacts: vars heldApp and heldBaseImage.
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Stage
+metadata:
+  name: prod-approval
+  namespace: deploy-anywhere-vm
+  annotations:
+    kargo.akuity.io/color: orange
+spec:
+  shard: sedemo-primary
+  requestedFreight:
+  - origin:
+      kind: Warehouse
+      name: app
+    sources:
+      stages:
+      - qa
+  - origin:
+      kind: Warehouse
+      name: base-image
+    sources:
+      stages:
+      - qa
+  promotionTemplate:
+    spec:
+      vars:
+      # '' when the Stage holds no Freight of that kind.
+      - name: heldApp
+        value: >-
+          ${{ imageFrom("ghcr.io/akuity/sedemo-monorepo-rollouts-app", warehouse("app")) == nil ? '' :
+          imageFrom("ghcr.io/akuity/sedemo-monorepo-rollouts-app", warehouse("app")).Tag
+          + '@' + imageFrom("ghcr.io/akuity/sedemo-monorepo-rollouts-app", warehouse("app")).Digest
+          + ' chart@' + (commitFrom("https://github.com/akuity/sedemo-monorepo", warehouse("app"))?.ID ?? '') }}
+      - name: heldBaseImage
+        value: >-
+          ${{ commitFrom("https://github.com/akuity/sedemo-vm-infra", warehouse("base-image")) == nil ? '' :
+          'infra@' + commitFrom("https://github.com/akuity/sedemo-vm-infra", warehouse("base-image")).ID }}
+      steps:
+      # When both kinds were rejected, either may be requested again: its issue
+      # covers both. requested-by: Kargo runs a promotion again from its first step
+      # if the controller restarts during the wait, and it must not stop itself.
+      - uses: fail
+        as: rejected-freight
+        vars:
+        - name: memory
+          value: ${{ stageMetadata(ctx.stage) }}
+        - name: appRejected
+          value: >-
+            ${{ vars.heldApp != '' && vars.heldApp == vars.memory?.['requested-app']
+            && vars.heldApp != vars.memory?.['approved-app'] }}
+        - name: baseImageRejected
+          value: >-
+            ${{ vars.heldBaseImage != '' && vars.heldBaseImage == vars.memory?.['requested-base-image']
+            && vars.heldBaseImage != vars.memory?.['approved-base-image'] }}
+        - name: other
+          value: "${{ ctx.targetFreight.origin.name == 'app' ? 'base-image' : 'app' }}"
+        if: >-
+          ${{ success() && (vars.memory?.['requested-by'] != ctx.promotion && (vars.other == 'app'
+          ? vars.appRejected && !vars.baseImageRejected : vars.baseImageRejected && !vars.appRejected)) }}
+        config:
+          message: >-
+            prod-approval still holds ${{ vars.memory['requested-' + vars.other + '-name'] }}.
+            ${{ (vars.memory['requested-issue'] ?? '') != ''
+            ? 'It was requested in ' + vars.memory['requested-issue'] + ' and not approved: that promotion did not succeed.'
+            : 'It was requested earlier and not approved: that promotion stopped before its Jira issue was recorded.' }}
+            This promotion would release it too, so it stopped. Nothing is broken, and no
+            Jira issue was opened. To continue, do one of these: (1) to leave it out, promote
+            an approved ${{ vars.other }} Freight to prod-approval; (2) to request it again,
+            promote the same ${{ vars.other }} Freight to prod-approval again. The Freight of
+            this promotion is remembered and goes with either one.
+      # Rendered as prod-east, so the "now" side of the ticket is what prod-east
+      # runs. Before the first release its branch does not exist: vm-render
+      # creates it empty, and the ticket says (none).
+      - task:
+          name: vm-render
+        as: render
+        vars:
+        - name: stage
+          value: prod-east
+      # Release diff for the change ticket: what prod runs now (the last deploy
+      # pin of prod-east) against what this promotion brings, for the app source,
+      # the config chart, and the base image's OS packages.
+      - uses: git-clone
+        as: infra-prev
+        if: ${{ success() && (outputs.render.prevInfraCommit != '' && outputs.render.prevInfraCommit != outputs.render.infraCommit) }}
+        config:
+          repoURL: https://github.com/akuity/sedemo-vm-infra
+          checkout:
+          - commit: ${{ outputs.render.prevInfraCommit }}
+            path: ./infra-prev
+      - uses: vm-release-diff
+        as: diff
+        config:
+          repoURL: https://github.com/akuity/sedemo-monorepo
+          prevAppRevision: ${{ outputs.render.prevAppRevision }}
+          appRevision: ${{ outputs.render.appRevision }}
+          prevChartCommit: ${{ outputs.render.prevChartCommit }}
+          chartCommit: ${{ outputs.render.chartCommit }}
+          prevPackages: "${{ outputs.render.prevInfraCommit == outputs.render.infraCommit ? './infra/aws/images/packages.txt' : './infra-prev/aws/images/packages.txt' }}"
+          packages: ./infra/aws/images/packages.txt
+      # Before the issue exists, so a promotion that fails here still counts as
+      # requested. The old issue key is cleared: it belongs to another request.
+      - uses: set-metadata
+        as: remember-request
+        config:
+          updates:
+          - kind: Stage
+            name: ${{ ctx.stage }}
+            values:
+              requested-by: ${{ ctx.promotion }}
+              requested-app: ${{ vars.heldApp }}
+              requested-app-name: app ${{ outputs.render.appVersion }}
+              requested-base-image: ${{ vars.heldBaseImage }}
+              requested-base-image-name: base-image ${{ outputs.render.baseTemplate }}
+              requested-issue: ''
+      - uses: jira
+        as: change
+        config:
+          credentials:
+            sharedSecretName: jira-access-secret
+          createIssue:
+            projectKey: CHANGE
+            issueType: Task
+            summary: "deploy-anywhere-vm prod-east and prod-west: rollouts-app ${{ outputs.render.appVersion }} on base ${{ outputs.render.baseTemplate }}"
+            labels:
+            - deploy-anywhere-vm
+            adfDescription:
+              type: doc
+              version: 1
+              content:
+                - type: heading
+                  attrs:
+                    level: 3
+                  content:
+                  - type: text
+                    text: "Release to prod-east and prod-west"
+                - type: paragraph
+                  content:
+                  - type: text
+                    text: "Kargo promotion: "
+                  - type: text
+                    text: "${{ ctx.promotion }}"
+                    marks:
+                    - type: link
+                      attrs:
+                        href: "https://kargo.akpdemoapps.link/project/${{ ctx.project }}/promotion/${{ ctx.promotion }}"
+                  - type: text
+                    text: ". Move this issue to Approved to release. prod-east and prod-west then deploy at the same time."
+                - type: heading
+                  attrs:
+                    level: 3
+                  content:
+                  - type: text
+                    text: "Application"
+                - type: paragraph
+                  content:
+                  - type: text
+                    text: "rollouts-app "
+                  - type: text
+                    text: "${{ ((outputs.render.prevAppVersion ?? '') != '' ? outputs.render.prevAppVersion : '(none)') }} -> ${{ outputs.render.appVersion }}"
+                    marks:
+                    - type: code
+                  - type: text
+                    text: " ("
+                  - type: text
+                    text: "source changes"
+                    marks:
+                    - type: link
+                      attrs:
+                        href: "${{ outputs.render.appRevision == '' ? 'https://github.com/akuity/sedemo-monorepo/tree/main/rollouts-app' : (outputs.render.prevAppRevision != '' ? 'https://github.com/akuity/sedemo-monorepo/compare/' + outputs.render.prevAppRevision + '...' + outputs.render.appRevision : 'https://github.com/akuity/sedemo-monorepo/commit/' + outputs.render.appRevision) }}"
+                  - type: text
+                    text: ")"
+                - type: codeBlock
+                  content:
+                  - type: text
+                    text: "${{ outputs.diff.appLog }}"
+                - type: heading
+                  attrs:
+                    level: 3
+                  content:
+                  - type: text
+                    text: "Configuration"
+                - type: paragraph
+                  content:
+                  - type: text
+                    text: "Config chart vm-app/config-chart ("
+                  - type: text
+                    text: "chart changes"
+                    marks:
+                    - type: link
+                      attrs:
+                        href: "${{ outputs.render.prevChartCommit != '' ? 'https://github.com/akuity/sedemo-monorepo/compare/' + outputs.render.prevChartCommit + '...' + outputs.render.chartCommit : 'https://github.com/akuity/sedemo-monorepo/commit/' + outputs.render.chartCommit }}"
+                  - type: text
+                    text: ")"
+                - type: codeBlock
+                  content:
+                  - type: text
+                    text: "${{ outputs.diff.chartLog }}"
+                - type: heading
+                  attrs:
+                    level: 3
+                  content:
+                  - type: text
+                    text: "Base image"
+                - type: paragraph
+                  content:
+                  - type: text
+                    text: "${{ ((outputs.render.prevBaseTemplate ?? '') != '' ? outputs.render.prevBaseTemplate : '(none)') }} -> ${{ outputs.render.baseTemplate }}"
+                    marks:
+                    - type: code
+                  - type: text
+                    text: ", OS packages: "
+                  - type: text
+                    text: "${{ outputs.diff.packagesSummary }}"
+                    marks:
+                    - type: strong
+                  - type: text
+                    text: " ("
+                  - type: text
+                    text: "image build changes"
+                    marks:
+                    - type: link
+                      attrs:
+                        href: "${{ outputs.render.prevInfraCommit != '' ? 'https://github.com/akuity/sedemo-vm-infra/compare/' + outputs.render.prevInfraCommit + '...' + outputs.render.infraCommit : 'https://github.com/akuity/sedemo-vm-infra/commit/' + outputs.render.infraCommit }}"
+                  - type: text
+                    text: ")"
+                - type: codeBlock
+                  content:
+                  - type: text
+                    text: "${{ outputs.diff.packagesDiff }}"
+      - uses: set-metadata
+        config:
+          updates:
+          - kind: Freight
+            name: ${{ ctx.targetFreight.name }}
+            values:
+              jira-issue-key: ${{ outputs.change.key }}
+          - kind: Stage
+            name: ${{ ctx.stage }}
+            values:
+              requested-issue: ${{ outputs.change.key }}
+      - uses: jira
+        as: change-approved
+        config:
+          credentials:
+            sharedSecretName: jira-access-secret
+          waitForStatus:
+            issueKey: ${{ outputs.change.key }}
+            expectedStatus: Approved
+      # Audit: who approved the CHANGE issue (human input). searchIssue's
+      # output is the issue itself (outputs.approval.changelog...), and its
+      # changelog names the user who moved it to Approved.
+      - uses: jira
+        as: approval
+        retry:
+          errorThreshold: 3
+        config:
+          credentials:
+            sharedSecretName: jira-access-secret
+          searchIssue:
+            jql: key = ${{ outputs.change.key }}
+            fields:
+            - status
+            expands:
+            - changelog
+      - uses: record-audit-event
+        as: audit-change-approved
+        retry:
+          errorThreshold: 3
+        config:
+          type: change-approved
+          actor: "jira:${{ last(filter(outputs.approval.changelog.histories, any(.items, .field == 'status' && .toString == 'Approved')))?.author?.displayName ?? 'unknown' }}"
+          message: "${{ outputs.change.key }} approved by ${{ last(filter(outputs.approval.changelog.histories, any(.items, .field == 'status' && .toString == 'Approved')))?.author?.displayName ?? 'unknown' }} for ${{ outputs.render.appVersion }} on ${{ outputs.render.baseTemplate }}"
+          data:
+            issue: https://eddiewebb.atlassian.net/browse/${{ outputs.change.key }}
+      # Last, so a promotion that succeeds is always remembered as approved, and one
+      # that fails is not.
+      - uses: set-metadata
+        as: remember-approval
+        retry:
+          errorThreshold: 3
+        config:
+          updates:
+          - kind: Stage
+            name: ${{ ctx.stage }}
+            values:
+              approved-app: ${{ vars.heldApp }}
+              approved-base-image: ${{ vars.heldBaseImage }}
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Stage
+metadata:
+  name: prod-east
+  namespace: deploy-anywhere-vm
+  annotations:
+    kargo.akuity.io/color: red
+spec:
+  shard: sedemo-primary
+  requestedFreight:
+  - origin:
+      kind: Warehouse
+      name: app
+    sources:
+      stages:
+      - prod-approval
+      autoPromotionOptions:
+        selectionPolicy: MatchUpstream
+  - origin:
+      kind: Warehouse
+      name: base-image
+    sources:
+      stages:
+      - prod-approval
+      autoPromotionOptions:
+        selectionPolicy: MatchUpstream
+  verification:
+    analysisTemplates:
+    - name: vm-health
+    args:
+    - name: stage
+      value: prod-east
+    - name: hosts
+      value: prod-east.deploy-anywhere-vm.internal:8080
+    - name: smoke
+      value: "false"
+    - name: appVersion
+      value: ${{ imageFrom("ghcr.io/akuity/sedemo-monorepo-rollouts-app", warehouse("app")).Tag }}
+  promotionTemplate:
+    spec:
+      steps:
+      - task:
+          name: vm-render
+        as: render
+      - uses: git-push
+        as: push
+        config:
+          path: ./out
+          targetBranch: rendered/deploy-anywhere-vm/prod-east
+      - task:
+          name: vm-converge
+        as: converge
+        vars:
+        - name: release
+          value: "${{ outputs.render.appVersion }} on ${{ outputs.render.baseTemplate }}"
+        - name: platformRef
+          value: ${{ outputs.push.commit }}
+      # The CHANGE issue is on the Freight that prod-approval promoted. Other
+      # Freight has no key: this step is then skipped and the promotion succeeds.
+      - uses: jira
+        as: comment
+        if: ${{ success() && ((freightMetadata(ctx.targetFreight.name)?.['jira-issue-key'] ?? '') != '') }}
+        config:
+          credentials:
+            sharedSecretName: jira-access-secret
+          commentOnIssue:
+            issueKey: ${{ freightMetadata(ctx.targetFreight.name)?.['jira-issue-key'] ?? '' }}
+            body: "Deployed ${{ outputs.render.appVersion }} on base ${{ outputs.render.baseTemplate }} to deploy-anywhere-vm-prod-east and verified. App: ${{ outputs.converge.appLinks }}. Promotion: ${{ ctx.promotion }}."
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Stage
+metadata:
+  name: prod-west
+  namespace: deploy-anywhere-vm
+  annotations:
+    kargo.akuity.io/color: red
+spec:
+  shard: sedemo-primary
+  requestedFreight:
+  - origin:
+      kind: Warehouse
+      name: app
+    sources:
+      stages:
+      - prod-approval
+      autoPromotionOptions:
+        selectionPolicy: MatchUpstream
+  - origin:
+      kind: Warehouse
+      name: base-image
+    sources:
+      stages:
+      - prod-approval
+      autoPromotionOptions:
+        selectionPolicy: MatchUpstream
+  verification:
+    analysisTemplates:
+    - name: vm-health
+    args:
+    - name: stage
+      value: prod-west
+    - name: hosts
+      value: prod-west.deploy-anywhere-vm.internal:8080
+    - name: smoke
+      value: "false"
+    - name: appVersion
+      value: ${{ imageFrom("ghcr.io/akuity/sedemo-monorepo-rollouts-app", warehouse("app")).Tag }}
+  promotionTemplate:
+    spec:
+      steps:
+      - task:
+          name: vm-render
+        as: render
+      - uses: git-push
+        as: push
+        config:
+          path: ./out
+          targetBranch: rendered/deploy-anywhere-vm/prod-west
+      - task:
+          name: vm-converge
+        as: converge
+        vars:
+        - name: release
+          value: "${{ outputs.render.appVersion }} on ${{ outputs.render.baseTemplate }}"
+        - name: platformRef
+          value: ${{ outputs.push.commit }}
+      # The CHANGE issue is on the Freight that prod-approval promoted. Other
+      # Freight has no key: this step is then skipped and the promotion succeeds.
+      - uses: jira
+        as: comment
+        if: ${{ success() && ((freightMetadata(ctx.targetFreight.name)?.['jira-issue-key'] ?? '') != '') }}
+        config:
+          credentials:
+            sharedSecretName: jira-access-secret
+          commentOnIssue:
+            issueKey: ${{ freightMetadata(ctx.targetFreight.name)?.['jira-issue-key'] ?? '' }}
+            body: "Deployed ${{ outputs.render.appVersion }} on base ${{ outputs.render.baseTemplate }} to deploy-anywhere-vm-prod-west and verified. App: ${{ outputs.converge.appLinks }}. Promotion: ${{ ctx.promotion }}."
+---
+# wake: starts the VMs that exist and waits until they are healthy. It never
+# changes what is deployed.
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Stage
+metadata:
+  name: wake
+  namespace: deploy-anywhere-vm
+spec:
+  shard: sedemo-primary
+  requestedFreight:
+  - origin: {kind: Warehouse, name: power}
+    sources: {direct: true}
+  promotionTemplate:
+    spec:
+      steps:
+      - uses: gha-dispatch-workflow   # no retry on this step: a retry could start a second run
+        as: dispatch
+        config:
+          repoURL: https://github.com/akuity/sedemo-vm-infra
+          workflowFile: aws-wake.yml
+          ref: main
+          timeout: 120
+      - uses: gha-wait-for-workflow
+        as: wait
+        retry: {timeout: 120m, errorThreshold: 16}   # 16: see vm-converge in tasks.yaml
+        config:
+          repoURL: https://github.com/akuity/sedemo-vm-infra
+          runID: ${{ outputs.dispatch.runID }}
+          expectedConclusion: success
+          pollInterval: 15s
+---
+# sleep: stops every VM without the grace period that protects a running
+# verification (`now`). It is not always immediate: the run still waits for a
+# converge or wake that holds a stage's lock.
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Stage
+metadata:
+  name: sleep
+  namespace: deploy-anywhere-vm
+spec:
+  shard: sedemo-primary
+  requestedFreight:
+  - origin: {kind: Warehouse, name: power}
+    sources: {direct: true}
+  promotionTemplate:
+    spec:
+      steps:
+      - uses: gha-dispatch-workflow   # no retry on this step: a retry could start a second run
+        as: dispatch
+        config:
+          repoURL: https://github.com/akuity/sedemo-vm-infra
+          workflowFile: aws-sleep.yml
+          ref: main
+          inputs:
+            now: "true"   # keep it a string; Kargo sends it to GitHub unchanged
+          timeout: 120
+      - uses: gha-wait-for-workflow
+        as: wait
+        retry: {timeout: 120m, errorThreshold: 16}   # 16: see vm-converge in tasks.yaml
+        config:
+          repoURL: https://github.com/akuity/sedemo-vm-infra
+          runID: ${{ outputs.dispatch.runID }}
+          expectedConclusion: success
+          pollInterval: 15s

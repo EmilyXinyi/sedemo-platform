@@ -1,0 +1,59 @@
+# The hosts are one label under akpdemoapps.link, so the wildcard DNS record
+# already covers them.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: deploy-anywhere-vm
+  namespace: deploy-anywhere-vm-ingress
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+spec:
+  ingressClassName: nginx
+  tls:
+  - secretName: tls-deploy-anywhere-vm
+    hosts:
+    - deploy-anywhere-vm-dev.akpdemoapps.link
+    - deploy-anywhere-vm-qa.akpdemoapps.link
+    - deploy-anywhere-vm-prod-east.akpdemoapps.link
+    - deploy-anywhere-vm-prod-west.akpdemoapps.link
+  rules:
+  - host: deploy-anywhere-vm-dev.akpdemoapps.link
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: dev
+            port:
+              number: 80
+  - host: deploy-anywhere-vm-qa.akpdemoapps.link
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: qa
+            port:
+              number: 80
+  - host: deploy-anywhere-vm-prod-east.akpdemoapps.link
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: prod-east
+            port:
+              number: 80
+  - host: deploy-anywhere-vm-prod-west.akpdemoapps.link
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: prod-west
+            port:
+              number: 80
